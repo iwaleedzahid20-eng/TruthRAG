@@ -1,0 +1,706 @@
+## *TRUTHRAG: RAG SYSTEM WITH HALLUCINATION DETECTION*
+
+Install Libraries
+
+!pip install -q langchain langchain-community langchain-huggingface langchain-text-splitter langchain-core
+!pip install -q sentence-transformers faiss-cpu
+!pip install -q transformers accerlate bitsandbytes
+!pip install -q datasets ragas gradio nltk
+print("All libraries installed")
+
+Importing & GPU check
+
+import os, json, warnings
+import torch
+import numpy as np
+import faiss
+import nltk
+warnings.filterwarnings("ignore")
+
+from datasets import load_dataset
+from sentence_transformers import SentenceTransformer
+from transformers import (
+    AutoTokenizer, AutoModelForCausalLM,
+    BitsAndBytesConfig, pipeline
+)
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.prompts import PromptTemplate
+
+nltk.download("punkt", quiet=True)
+nltk.download("punkt", quiet=True)
+
+print(f"Imports done")
+print(f"GPU:{torch.cuda.is_available()}")
+if torch.cuda.is_available():
+  print(f"Device:{torch.cuda.get_device_name(0)}")
+  print(f"VRAM:{torch.cuda.get_device_properties(0).total_memory/1e9:.1f}GB")
+
+Mounting Google drive
+
+from google.colab import drive
+drive.mount("/content/drive")
+
+DRIVE_DIR = "/content/drive/MyDrive/TruthRAG"
+os.makedirs(DRIVE_DIR, exist_ok=True)
+print(f" Drive mounted → {DRIVE_DIR}")
+
+# **Document Ingestion & Indexing**
+
+Loading Wikipedia
+
+print("Loading Wikipedia dataset...")
+
+wiki = load_dataset(
+    "wikimedia/wikipedia",
+    "20231101.en",
+    split="train",
+    streaming=True,
+)
+
+raw_docs = []
+for i, article in enumerate(wiki):
+    if i >= 500:
+        break
+    raw_docs.append({
+        "title": article["title"],
+        "text":  article["text"][:2000]
+    })
+
+print(f" Loaded {len(raw_docs)} articles")
+print(f"   Example: '{raw_docs[0]['title']}'")
+
+chunk documents
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=512,
+    chunk_overlap=50,
+)
+
+chunks = []
+chunk_meta = []
+
+for doc in raw_docs:
+  splits = splitter.split_text(doc["text"])
+  for i, chunk in enumerate(splits):
+    chunks.append(chunk)
+    chunk_meta.append({"title":doc["title"], "chunk_id": i})
+
+print(f"{len(chunks)} chunks from {len(raw_docs)} articles")
+print(f" Avg length: {np.mean([len(c) for c in chunks]):.0f} chars")
+print(f"\nSample -> [{chunk_meta[0]['title']}]\n{chunks[0][:200]}...")
+
+Embed with MiniLM
+
+print("Loading embedding model...")
+embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+print("Embedding all chunks (`1-2 min)...")
+embeddings = embedder.encode(
+    chunks,
+    batch_size=64,
+    show_progress_bar=True,
+    convert_to_tensor=True,
+)
+print(f"Embeddings shape: {embeddings.shape}")
+
+Building and saving FAISS Index
+
+FAISS_PATH = f"{DRIVE_DIR}/wiki_index.faiss"
+META_PATH = f"{DRIVE_DIR}/wiki_meta.json"
+
+dim = embeddings.shape[1]
+index = faiss.IndexFlatL2(dim)
+index.add(embeddings.cpu().numpy().astype(np.float32))
+
+faiss.write_index(index, FAISS_PATH)
+with open(META_PATH, "w") as f:
+  json.dump({"chunks": chunks, "meta": chunk_meta}, f)
+
+print(f"FAISS index: {index.ntotal} vectors saved to drive")
+
+Test Retrieval
+
+def retrieve(query, k=3):
+  q_vec = embedder.encode([query], convert_to_numpy=True).astype(np.float32)
+  distances, indices = index.search(q_vec, k)
+  results = []
+  for dist, idx in zip(distances[0], indices[0]):
+    results.append({
+        "chunk": chunks[idx],
+        "title": chunk_meta[idx]["title"],
+        "score": float(dist)
+     })
+  return results
+
+test = retrieve("What is photosynthesis?", k=3)
+for i, r in enumerate(test):
+    print(f"[{i+1}] {r['title']}  (score={r['score']:.2f})")
+    print(f"     {r['chunk'][:200]}...\n")
+
+# **RAG Pipeline**
+
+Loading Mistral 7B
+
+!pip install -q -U bitsandbytes>=0.46.1
+
+Model_ID = "mistralai/Mistral-7B-Instruct-v0.2"
+
+bib_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_use_double_quant=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.float16,
+)
+
+tokenizer = AutoTokenizer.from_pretrained(Model_ID)
+model = AutoModelForCausalLM.from_pretrained(
+    Model_ID,
+    quantization_config=bib_config,
+    device_map="auto",
+)
+print("Mistral-7B loaded")
+print(f"VRAM used: {torch.cuda.memory_allocated()/1e9:.2f} GB")
+
+Generation Pipeline & Prompt
+
+hf_pipe = pipeline(
+    "text-generation",
+    model=model,
+    tokenizer=tokenizer,
+    max_new_tokens=300,
+    temperature=0.1,
+    do_sample=True,
+    repetition_penalty=1.1,
+    return_full_text=False,
+)
+
+PROMPT_TEMPLATE = """<s>[INST]
+You are a helpful assistanct. Answer the question using ONLY the context below.
+If the context does not contain enough information, say "I DON"T know based on the provided documents."
+Do NOT use any outside knowledge.
+
+Context:
+{context}
+
+Question: {question}
+[/INST]"""
+
+prompt = PromptTemplate(
+    input_variables=["context", "question"],
+    template=PROMPT_TEMPLATE
+)
+print("Pipeline and prompt ready")
+
+RAG Query Function
+
+def rag_query(question, k=3, verbose=False):
+
+  retrieved = retrieve(question, k=k)
+  context = "\n\n".join([f"[{r['title']}]\n{r['chunk']}" for r in retrieved])
+
+  filled = prompt.format(context=context, question=question)
+
+  output = hf_pipe(filled)
+  answer = output[0]["generated_text"].strip()
+
+  if verbose:
+    print(f"Q: {question}\nA: {answer}")
+    print(f"Sources: {[r['title'] for r in retrieved]}\n")
+
+  return {
+      "question": question,
+      "answer": answer,
+      "context": context,
+      "retrieved": retrieved,
+  }
+
+print("rag_query() ready")
+
+
+Test RAG on Sample Questions
+
+test_questions = [
+    "Who invented the telephone?",
+    "What is the speed of light?",
+    "What causes rainbows?",
+]
+
+rag_results = []
+for q in test_questions:
+  print("=" * 60)
+  result = rag_query(q, verbose=True)
+  rag_results.append(result)
+
+Load NLI Model
+
+# **Hallucination Detection**
+
+from transformers import pipeline as hf_pipeline
+
+print("Loading DeBERTa NLI model...")
+nli_pipe = hf_pipeline(
+    "text-classification",
+    model="cross-encoder/nli-deberta-v3-small",
+    device=0 if torch.cuda.is_available() else -1,
+)
+print("NLI model loaded")
+
+test_out = nli_pipe("The sky is blue. [SEP] The sky appears blue due to Rayleign scattering.")
+print(f" Test output: {test_out}")
+
+
+Hallucination Detector Function
+
+from nltk.tokenize import sent_tokenize
+
+def detect_hallucination(answer, context, threshold=0.3):
+    sentences = sent_tokenize(answer)
+    results   = []
+
+    context_chunks = [c.strip() for c in context.split("\n\n") if len(c.strip()) > 20]
+
+    for sent in sentences:
+        if len(sent.strip()) < 10:
+            continue
+
+        best_entail_score = 0.0
+
+
+        for chunk in context_chunks:
+            nli_input = f"{chunk[:500]} [SEP] {sent}"
+            nli_out   = nli_pipe(nli_input, truncation=True, max_length=512, top_k=None)
+
+            for item in nli_out:
+                if item["label"].lower() == "entailment":
+                    if item["score"] > best_entail_score:
+                        best_entail_score = item["score"]
+                    break
+
+        results.append({
+            "sentence":     sent,
+            "label":        "GROUNDED" if best_entail_score >= threshold else "HALLUCINATED",
+            "entail_score": round(best_entail_score, 3),
+        })
+
+    return results
+
+print(" detect_hallucination() ready")
+
+Run Detection & Print Results
+
+import nltk
+nltk.download('punkt_tab')
+
+def print_detection(result):
+    print(f"\nQuestion: {result['question']}")
+    print("─" * 60)
+    detections = detect_hallucination(result["answer"], result["context"])
+    for d in detections:
+        icon = "[GROUNDED]" if d["label"] == "GROUNDED" else "[HALLUCINATED]"
+        print(f"{icon} (score={d['entail_score']})")
+        print(f"   {d['sentence']}\n")
+    return detections
+
+all_detections = []
+for res in rag_results:
+    dets = print_detection(res)
+    all_detections.append(dets)
+
+# **Evaluation**
+
+RAGAS Evaluation
+
+import matplotlib.pyplot as plt
+from nltk.tokenize import sent_tokenize
+
+def evaluate_rag(rag_results, all_detections):
+    print("=" * 60)
+    print("         RAG + HALLUCINATION DETECTION EVALUATION")
+    print("=" * 60)
+
+    total_grounded     = 0
+    total_hallucinated = 0
+    total_sentences    = 0
+
+    for i, (result, detections) in enumerate(zip(rag_results, all_detections)):
+        grounded     = sum(1 for d in detections if d["label"] == "GROUNDED")
+        hallucinated = sum(1 for d in detections if d["label"] == "HALLUCINATED")
+        total        = grounded + hallucinated
+
+        total_grounded     += grounded
+        total_hallucinated += hallucinated
+        total_sentences    += total
+
+        print(f"\nQ{i+1}: {result['question']}")
+        print(f"     Sentences  : {total}")
+        print(f"     Grounded   : {grounded}  ({100*grounded/max(total,1):.0f}%)")
+        print(f"     Hallucinated: {hallucinated}  ({100*hallucinated/max(total,1):.0f}%)")
+        print(f"     Sources    : {list(set([r['title'] for r in result['retrieved']]))}")
+
+    print("\n" + "=" * 60)
+    print("OVERALL SUMMARY")
+    print("=" * 60)
+    print(f"Total sentences evaluated : {total_sentences}")
+    print(f"Total grounded            : {total_grounded}  ({100*total_grounded/max(total_sentences,1):.0f}%)")
+    print(f"Total hallucinated        : {total_hallucinated}  ({100*total_hallucinated/max(total_sentences,1):.0f}%)")
+
+    return total_grounded, total_hallucinated
+
+total_grounded, total_hallucinated = evaluate_rag(rag_results, all_detections)
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+axes[0].pie(
+    [total_grounded, total_hallucinated],
+    labels=["Grounded", "Hallucinted"],
+    colors=["#2ecc71", "#e74c3c"],
+    autopct="%1.0f%%", startangle=90,
+    textprops={"fontsize": 13}
+)
+axes[0].set_title("Sentence-level Hallucination Rate", fontweight="bold")
+
+scores = [d["entail_score"] for d in all_detections for d in dets]
+axes[1].hist(scores, bins=10, color="#3498db", edgecolor="white", alpha=0.85)
+axes[1].axvline(0.3, color="red", linestyle="--", linewidth=1.5, label="threshold=0.3")
+axes[1].set_xlabel("Entailment Score")
+axes[1].set_ylabel("Count")
+axes[1].set_title("Distribution of Entailment Scores", fontweight="bold")
+axes[1].legend()
+
+plt.tight_layout()
+plt.savefig(f"{DRIVE_DIR}/evaluation_charts.png", dpi=150, bbox_inches="tight")
+plt.show()
+print("Charts saved to Drive")
+
+# **Gradio Demo**
+
+Build Gradio Interface
+
+import gradio as gr
+
+custom_css = """
+* { box-sizing: border-box; }
+
+body, .gradio-container {
+    background-color: #0f1117 !important;
+    font-family: 'Segoe UI', sans-serif !important;
+}
+
+/* Main title */
+.main-title {
+    text-align: center;
+    padding: 30px 20px 10px;
+}
+.main-title h1 {
+    font-size: 2.4em;
+    font-weight: 700;
+    color: #ffffff;
+    margin: 0;
+    letter-spacing: -0.5px;
+}
+.main-title p {
+    color: #8b8fa8;
+    font-size: 1em;
+    margin-top: 8px;
+}
+
+/* Stats bar */
+.stats-bar {
+    display: flex;
+    justify-content: center;
+    gap: 20px;
+    padding: 14px 20px;
+    background: #1a1d2e;
+    border-radius: 12px;
+    margin: 10px 0 20px;
+    border: 1px solid #2a2d3e;
+}
+.stat-item {
+    text-align: center;
+}
+.stat-number {
+    font-size: 1.4em;
+    font-weight: 700;
+    color: #4f8ef7;
+}
+.stat-label {
+    font-size: 0.75em;
+    color: #8b8fa8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+/* Input panel */
+.input-panel {
+    background: #1a1d2e !important;
+    border: 1px solid #2a2d3e !important;
+    border-radius: 14px !important;
+    padding: 20px !important;
+}
+
+/* Textbox */
+textarea, input[type="text"] {
+    background: #0f1117 !important;
+    border: 1px solid #2a2d3e !important;
+    color: #ffffff !important;
+    border-radius: 10px !important;
+    font-size: 0.95em !important;
+    padding: 12px !important;
+}
+textarea:focus, input:focus {
+    border-color: #4f8ef7 !important;
+    outline: none !important;
+    box-shadow: 0 0 0 2px rgba(79,142,247,0.15) !important;
+}
+
+/* Button */
+.ask-btn {
+    background: linear-gradient(135deg, #4f8ef7, #7b5ea7) !important;
+    color: white !important;
+    border: none !important;
+    border-radius: 10px !important;
+    padding: 14px !important;
+    font-size: 1em !important;
+    font-weight: 600 !important;
+    cursor: pointer !important;
+    width: 100% !important;
+    margin-top: 10px !important;
+    transition: opacity 0.2s !important;
+}
+.ask-btn:hover { opacity: 0.88 !important; }
+
+/* Slider */
+input[type="range"] {
+    accent-color: #4f8ef7 !important;
+}
+
+/* Answer box */
+.answer-box {
+    background: #1a1d2e !important;
+    border: 1px solid #2a2d3e !important;
+    border-radius: 14px !important;
+    padding: 20px !important;
+    min-height: 200px !important;
+}
+
+/* Accordion */
+.gr-accordion {
+    background: #1a1d2e !important;
+    border: 1px solid #2a2d3e !important;
+    border-radius: 12px !important;
+    margin-top: 12px !important;
+}
+
+/* Labels */
+label, .gr-label {
+    color: #8b8fa8 !important;
+    font-size: 0.82em !important;
+    font-weight: 500 !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.4px !important;
+}
+
+/* Examples table */
+.gr-samples-table {
+    background: #1a1d2e !important;
+    border-radius: 10px !important;
+    border: 1px solid #2a2d3e !important;
+}
+.gr-samples-table td {
+    color: #c5c8d6 !important;
+    font-size: 0.88em !important;
+}
+"""
+
+session_stats = {"total": 0, "grounded": 0, "hallucinated": 0}
+
+def truthrag_demo(question, num_chunks):
+    if not question.strip():
+        return (
+            "<div style='color:#8b8fa8; text-align:center; padding:40px; font-size:0.95em'>"
+            "Enter a question above and click <strong>Ask TruthRAG</strong></div>",
+            "",
+            build_stats_html()
+        )
+
+    result     = rag_query(question, k=int(num_chunks))
+    detections = detect_hallucination(result["answer"], result["context"], threshold=0.3)
+
+    for d in detections:
+        session_stats["total"] += 1
+        if d["label"] == "GROUNDED":
+            session_stats["grounded"] += 1
+        else:
+            session_stats["hallucinated"] += 1
+
+    total     = len(detections)
+    grounded  = sum(1 for d in detections if d["label"] == "GROUNDED")
+    faith_pct = int(100 * grounded / max(total, 1))
+
+    if faith_pct >= 70:
+        faith_color = "#2ecc71"
+        faith_label = "High"
+    elif faith_pct >= 40:
+        faith_color = "#f39c12"
+        faith_label = "Medium"
+    else:
+        faith_color = "#e74c3c"
+        faith_label = "Low"
+
+    html = f"""
+    <div style='font-family:Segoe UI,sans-serif; padding:4px'>
+
+      <!-- Faithfulness badge -->
+      <div style='display:flex; align-items:center; gap:10px; margin-bottom:16px;
+                  padding:10px 14px; background:#0f1117; border-radius:10px;
+                  border:1px solid #2a2d3e'>
+        <span style='font-size:0.8em; color:#8b8fa8; text-transform:uppercase;
+                     letter-spacing:0.4px'>Faithfulness</span>
+        <span style='font-size:1.1em; font-weight:700; color:{faith_color}'>
+          {faith_pct}% — {faith_label}
+        </span>
+        <span style='margin-left:auto; font-size:0.8em; color:#8b8fa8'>
+          {grounded}/{total} sentences grounded
+        </span>
+      </div>
+
+      <!-- Sentences -->
+      <div style='display:flex; flex-direction:column; gap:8px'>
+    """
+
+    for d in detections:
+        if d["label"] == "GROUNDED":
+            border  = "#2ecc71"
+            bg      = "rgba(46,204,113,0.08)"
+            badge_bg= "rgba(46,204,113,0.15)"
+            badge_c = "#2ecc71"
+            tag     = "GROUNDED"
+        else:
+            border  = "#e74c3c"
+            bg      = "rgba(231,76,60,0.08)"
+            badge_bg= "rgba(231,76,60,0.15)"
+            badge_c = "#e74c3c"
+            tag     = "HALLUCINATED"
+
+        html += f"""
+        <div style='background:{bg}; border-left:3px solid {border};
+                    border-radius:8px; padding:12px 14px;'>
+          <div style='display:flex; justify-content:space-between;
+                      align-items:center; margin-bottom:6px'>
+            <span style='background:{badge_bg}; color:{badge_c}; font-size:0.72em;
+                         font-weight:600; padding:2px 8px; border-radius:20px;
+                         text-transform:uppercase; letter-spacing:0.5px'>{tag}</span>
+            <span style='color:#8b8fa8; font-size:0.75em'>
+              score: {d['entail_score']}
+            </span>
+          </div>
+          <p style='color:#e0e3ef; font-size:0.92em; line-height:1.6; margin:0'>
+            {d['sentence']}
+          </p>
+        </div>
+        """
+
+    html += "</div></div>"
+
+    sources = ""
+    seen    = []
+    for r in result["retrieved"]:
+        if r["title"] not in seen:
+            seen.append(r["title"])
+            sources += f"**📄 {r['title']}**\n{r['chunk'][:400]}...\n\n---\n\n"
+
+    return html, sources, build_stats_html()
+
+
+def build_stats_html():
+    t = session_stats["total"]
+    g = session_stats["grounded"]
+    h = session_stats["hallucinated"]
+    pct = int(100 * g / max(t, 1))
+    return f"""
+    <div style='display:flex; justify-content:space-around; padding:12px;
+                background:#1a1d2e; border-radius:12px; border:1px solid #2a2d3e'>
+      <div style='text-align:center'>
+        <div style='font-size:1.5em; font-weight:700; color:#4f8ef7'>{t}</div>
+        <div style='font-size:0.72em; color:#8b8fa8; text-transform:uppercase'>Sentences</div>
+      </div>
+      <div style='text-align:center'>
+        <div style='font-size:1.5em; font-weight:700; color:#2ecc71'>{g}</div>
+        <div style='font-size:0.72em; color:#8b8fa8; text-transform:uppercase'>Grounded</div>
+      </div>
+      <div style='text-align:center'>
+        <div style='font-size:1.5em; font-weight:700; color:#e74c3c'>{h}</div>
+        <div style='font-size:0.72em; color:#8b8fa8; text-transform:uppercase'>Hallucinated</div>
+      </div>
+      <div style='text-align:center'>
+        <div style='font-size:1.5em; font-weight:700; color:#f39c12'>{pct}%</div>
+        <div style='font-size:0.72em; color:#8b8fa8; text-transform:uppercase'>Faithfulness</div>
+      </div>
+    </div>
+    """
+
+with gr.Blocks(css=custom_css, title="TruthRAG") as demo:
+
+    gr.HTML("""
+    <div class='main-title'>
+      <h1>🔍 TruthRAG</h1>
+      <p>Retrieval-Augmented Generation with Automated Hallucination Detection</p>
+    </div>
+    """)
+    gr.HTML("""
+    <div style='background:#1a1d2e; border:1px solid #2a2d3e; border-radius:10px;
+                padding:12px 16px; margin-bottom:16px; font-size:0.82em; color:#8b8fa8'>
+       <strong style='color:#4f8ef7'>Corpus:</strong>
+      500 Wikipedia articles (A–B) —
+      try asking about <em>Algae, Einstein, Anarchism, Astronomical unit, Aristotle</em>
+    </div>
+    """)
+
+    stats_display = gr.HTML(value=build_stats_html())
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            gr.HTML("<div style='color:#8b8fa8; font-size:0.8em; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:8px'>Ask a Question</div>")
+            question_box = gr.Textbox(
+                placeholder="e.g. Who was Albert Einstein?",
+                lines=3,
+                show_label=False
+            )
+            num_chunks = gr.Slider(
+                minimum=1, maximum=5, value=3, step=1,
+                label="Chunks to retrieve (k)"
+            )
+            submit_btn = gr.Button("Ask TruthRAG →", elem_classes=["ask-btn"])
+
+            gr.HTML("<div style='color:#8b8fa8; font-size:0.8em; text-transform:uppercase; letter-spacing:0.4px; margin:16px 0 8px'>Try an example</div>")
+            gr.Examples(
+                examples=[
+                    ["Who was Albert Einstein?", 3],
+                    ["What is Anarchism?", 3],
+                    ["What is an Astronomical unit?", 3],
+                    ["What is Algae?", 3],
+                    ["Who invented the telephone?", 3],
+                ],
+                inputs=[question_box, num_chunks],
+                label=""
+            )
+
+        with gr.Column(scale=2):
+            gr.HTML("<div style='color:#8b8fa8; font-size:0.8em; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:8px'>Answer Analysis</div>")
+            answer_html = gr.HTML(
+                value="<div style='color:#8b8fa8; text-align:center; padding:60px; font-size:0.95em'>Your answer will appear here</div>"
+            )
+            with gr.Accordion("📄 Retrieved Source Chunks", open=False):
+                sources_box = gr.Markdown()
+
+    submit_btn.click(
+        fn=truthrag_demo,
+        inputs=[question_box, num_chunks],
+        outputs=[answer_html, sources_box, stats_display]
+    )
+
+print(" Professional UI ready")
+
+Gradio Demo
+
+demo.launch(share=True)
